@@ -1,7 +1,5 @@
 fastapi
 uvicorn[standard]
 python-multipart
-deepface
-tf-keras
 opencv-python
 numpy
