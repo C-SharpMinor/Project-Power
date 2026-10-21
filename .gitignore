@@ -1,0 +1,21 @@
+# Biometric data and secrets
+*.db
+*.sqlite3
+*.pem
+*.key
+.env
+
+# Models (download links go in the README)
+*.onnx
+*.h5
+
+# Old finger experiment
+finger_dataset/
+cropped_dataset/
+
+# Python / editor
+__pycache__/
+*.pyc
+.venv/
+venv/
+.vscode/

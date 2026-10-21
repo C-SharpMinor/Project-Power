@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roll call admin</title>
+<style>
+  :root { --bg:#f3f1ec; --ink:#1d2a26; --muted:#66736e; --line:#cfd6d2; --ok:#17794a; --bad:#b3261e; --accent:#0f5c4d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 Georgia, "Times New Roman", serif; background:var(--bg); color:var(--ink); }
+  main { max-width:56rem; margin:0 auto; padding:1.25rem; }
+  h1 { font-size:1.6rem; margin:.5rem 0 1rem; }
+  h2 { font-size:1.15rem; margin:1.5rem 0 .5rem; }
+  .bar { display:flex; flex-wrap:wrap; gap:.5rem; align-items:end; }
+  .bar label { font-weight:bold; display:block; font-size:.9rem; }
+  input { padding:.55rem; font:inherit; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  button { padding:.6rem .9rem; font:inherit; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button.alt { background:transparent; color:var(--accent); }
+  button.del { padding:.2rem .5rem; font-size:.85rem; background:transparent; color:var(--bad); border-color:var(--bad); }
+  button:focus-visible, input:focus-visible { outline:3px solid #e0a100; outline-offset:2px; }
+  .stats { display:flex; gap:1rem; margin-top:1rem; }
+  .stat { flex:1; padding:.75rem; background:#fff; border:1px solid var(--line); border-radius:8px; }
+  .stat b { display:block; font-size:1.6rem; }
+  .wrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--line); }
+  th, td { text-align:left; padding:.45rem .7rem; border-bottom:1px solid var(--line); }
+  th { background:#e8ebe7; }
+  #msg { margin-top:1rem; padding:.7rem; border-radius:6px; display:none; background:#f8e1df; color:var(--bad); }
+  .empty { color:var(--muted); padding:.5rem 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Roll call admin</h1>
+  <div class="bar">
+    <div><label for="key">Admin key</label><input id="key" type="password"></div>
+    <div><label for="day">Date</label><input id="day" type="date"></div>
+    <button id="load">Load</button>
+    <button id="csv" class="alt">Download CSV</button>
+  </div>
+  <div id="msg" role="alert"></div>
+
+  <div class="stats">
+    <div class="stat"><b id="nPresent">–</b>Signed</div>
+    <div class="stat"><b id="nAbsent">–</b>Not signed</div>
+  </div>
+
+  <h2>Signed</h2>
+  <div class="wrap"><table><thead><tr><th>Matric</th><th>Name</th><th>Time</th><th>Score</th><th></th></tr></thead><tbody id="present"></tbody></table></div>
+
+  <h2>Not signed</h2>
+  <div class="wrap"><table><thead><tr><th>Matric</th><th>Name</th><th></th></tr></thead><tbody id="absent"></tbody></table></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+$("day").value = new Date().toLocaleDateString("en-CA");
+$("key").value = sessionStorage.getItem("adminKey") || "";
+
+function fail(text) { const m = $("msg"); m.textContent = text; m.style.display = text ? "block" : "none"; }
+
+async function api(url, opts = {}) {
+  fail("");
+  try {
+    const res = await fetch(url, { ...opts, headers: { "X-Admin-Key": $("key").value } });
+    if (!res.ok) {
+      let d = {}; try { d = await res.json(); } catch (_) {}
+      throw new Error(typeof d.detail === "string" ? d.detail : "Request failed (" + res.status + ")");
+    }
+    return res;
+  } catch (e) {
+    fail(e instanceof TypeError ? "Cannot reach the server." : e.message);
+    return null;
+  }
+}
+
+function cell(tr, text) { const td = document.createElement("td"); td.textContent = text; tr.appendChild(td); }
+function fill(body, rows, cols, matricIdx) {
+  body.replaceChildren();
+  if (!rows.length) { const tr = body.insertRow(); const td = tr.insertCell(); td.colSpan = cols + 1; td.className = "empty"; td.textContent = "None"; return; }
+  rows.forEach(r => {
+    const tr = body.insertRow();
+    r.forEach((v, i) => cell(tr, i === 2 && cols === 4 ? String(v).replace("T", " ").slice(11) : v));
+    const td = tr.insertCell(), b = document.createElement("button");
+    b.className = "del"; b.textContent = "Remove";
+    b.onclick = () => remove(r[matricIdx], r[1]);
+    td.appendChild(b);
+  });
+}
+
+async function load() {
+  const res = await api("/api/admin/summary?day=" + $("day").value);
+  if (!res) return;
+  sessionStorage.setItem("adminKey", $("key").value);
+  const d = await res.json();
+  $("nPresent").textContent = d.present.length; $("nAbsent").textContent = d.absent.length;
+  fill($("present"), d.present, 4, 0); fill($("absent"), d.absent, 2, 0);
+}
+async function remove(matric, name) {
+  if (!confirm(`Remove ${name} (${matric}) and all their attendance records? This cannot be undone.`)) return;
+  if (await api("/api/admin/student/" + encodeURIComponent(matric), { method: "DELETE" })) load();
+}
+async function csv() {
+  const res = await api("/api/attendance.csv?day=" + $("day").value);
+  if (!res) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await res.blob()); a.download = `rollcall_${$("day").value}.csv`; a.click();
+}
+$("load").onclick = load; $("csv").onclick = csv;
+if ($("key").value) load();
+</script>
+</body>
+</html>

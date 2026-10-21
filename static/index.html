@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hall roll call</title>
+<style>
+  :root { --bg:#f3f1ec; --ink:#1d2a26; --muted:#66736e; --line:#cfd6d2; --ok:#17794a; --bad:#b3261e; --accent:#0f5c4d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 Georgia, "Times New Roman", serif; background:var(--bg); color:var(--ink); }
+  main { max-width:30rem; margin:0 auto; padding:1.25rem; }
+  h1 { font-size:1.6rem; margin:.5rem 0 .25rem; }
+  p.sub { margin:0 0 1rem; color:var(--muted); }
+  nav { display:flex; gap:.5rem; margin-bottom:1rem; }
+  nav button { flex:1; padding:.6rem; border:1px solid var(--line); background:transparent; font:inherit; cursor:pointer; border-radius:6px; }
+  nav button[aria-pressed="true"] { background:var(--ink); color:#fff; border-color:var(--ink); }
+  video { width:100%; aspect-ratio:4/3; background:#000; border-radius:10px; transform:scaleX(-1); object-fit:cover; }
+  label { display:block; margin:.75rem 0 .25rem; font-weight:bold; }
+  input { width:100%; padding:.65rem; font:inherit; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  .go { width:100%; margin-top:1rem; padding:.85rem; font:inherit; font-weight:bold; background:var(--accent); color:#fff; border:0; border-radius:6px; cursor:pointer; }
+  .go:disabled { opacity:.5; }
+  .go.alt { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  button:focus-visible, input:focus-visible { outline:3px solid #e0a100; outline-offset:2px; }
+  #msg { margin-top:1rem; padding:.8rem; border-radius:6px; display:none; }
+  #msg.ok { display:block; background:#dff1e7; color:var(--ok); }
+  #msg.bad { display:block; background:#f8e1df; color:var(--bad); }
+  [hidden] { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Hall roll call</h1>
+  <p class="sub">Enter your matric number, look at the camera, and tap the button.</p>
+  <nav>
+    <button id="tabRoll" aria-pressed="true">Roll call</button>
+    <button id="tabReg" aria-pressed="false">Register (staff)</button>
+  </nav>
+
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="snap" hidden></canvas>
+
+  <section id="roll">
+    <label for="matric">Matric number</label>
+    <input id="matric" autocomplete="off" autocapitalize="characters">
+    <button class="go" id="signBtn">Sign roll call</button>
+  </section>
+
+  <section id="reg" hidden>
+    <label for="key">Admin key</label>
+    <input id="key" type="password">
+    <label for="rMatric">Matric number</label>
+    <input id="rMatric" autocomplete="off" autocapitalize="characters">
+    <label for="rName">Full name</label>
+    <input id="rName" autocomplete="off">
+    <button class="go alt" id="shotBtn">Take photo (<span id="count">0</span> of 3)</button>
+    <button class="go" id="saveBtn" disabled>Save registration</button>
+    <button class="go alt" id="csvBtn">Download today's attendance</button>
+  </section>
+
+  <div id="msg" role="status"></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const cam = $("cam"), snap = $("snap"), msg = $("msg");
+let shots = [];
+
+navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: 640, height: 480 } })
+  .then(s => cam.srcObject = s)
+  .catch(() => show("Camera blocked. The page must be opened over https and camera permission allowed.", false));
+
+function show(text, ok) { msg.textContent = text; msg.className = ok ? "ok" : "bad"; }
+function frame() {
+  if (!cam.videoWidth) throw new Error("The camera is not ready yet. Allow camera access and wait a moment.");
+  snap.width = cam.videoWidth; snap.height = cam.videoHeight;
+  snap.getContext("2d").drawImage(cam, 0, 0);
+  return new Promise(r => snap.toBlob(r, "image/jpeg", 0.92));
+}
+function explain(detail) {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) return "Incomplete request. Refresh the page (Ctrl+F5) and try again.";
+  return "Something went wrong. Please try again.";
+}
+async function send(url, body, btn) {
+  btn.disabled = true; msg.className = "";
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 45000);
+  try {
+    const res = await fetch(url, { method: "POST", body, signal: ctrl.signal });
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok) throw new Error(explain(data.detail));
+    return data;
+  } catch (e) {
+    show(e.name === "AbortError" ? "The server took too long. Please try again."
+      : e instanceof TypeError ? "Cannot reach the server. Check that you are on the hostel Wi-Fi."
+      : e.message, false);
+    return null;
+  } finally { clearTimeout(timer); btn.disabled = false; }
+}
+window.addEventListener("unhandledrejection", e => {
+  show(e.reason && e.reason.message ? e.reason.message : "Unexpected error. Please try again.", false);
+  ["signBtn", "shotBtn", "csvBtn"].forEach(id => $(id).disabled = false);
+});
+function tab(reg) {
+  $("roll").hidden = reg; $("reg").hidden = !reg;
+  $("tabRoll").setAttribute("aria-pressed", !reg); $("tabReg").setAttribute("aria-pressed", reg);
+  msg.className = "";
+}
+$("tabRoll").onclick = () => tab(false);
+$("tabReg").onclick = () => tab(true);
+
+$("signBtn").onclick = async () => {
+  const matric = $("matric").value.trim();
+  if (!matric) return show("Enter your matric number first.", false);
+  const btn = $("signBtn");
+  let fd = new FormData(); fd.append("matric", matric);
+  const c = await send("/api/challenge", fd, btn);
+  if (!c) return;
+  btn.disabled = true;
+  show(`Look straight at the camera, then slowly turn your head to YOUR ${c.direction.toUpperCase()} and hold.`, true);
+  const blobs = [];
+  for (let i = 0; i < 10; i++) { blobs.push(await frame()); await new Promise(r => setTimeout(r, 300)); }
+  fd = new FormData(); fd.append("matric", matric); fd.append("token", c.token);
+  blobs.forEach((b, i) => fd.append("frames", b, `f${i}.jpg`));
+  const d = await send("/api/rollcall", fd, btn);
+  if (d) show(`Signed: ${d.name} at ${d.time.replace("T", " ")}`, true);
+};
+
+$("shotBtn").onclick = async () => {
+  shots.push(await frame());
+  $("count").textContent = shots.length;
+  $("saveBtn").disabled = shots.length < 3;
+};
+$("saveBtn").onclick = async () => {
+  const fd = new FormData();
+  fd.append("key", $("key").value); fd.append("matric", $("rMatric").value);
+  fd.append("name", $("rName").value);
+  shots.forEach((b, i) => fd.append("files", b, `p${i}.jpg`));
+  const d = await send("/api/register", fd, $("saveBtn"));
+  if (d) { show(`Registered ${d.name}.`, true); shots = []; $("count").textContent = 0; $("saveBtn").disabled = true; }
+};
+$("csvBtn").onclick = () => { location.href = "/api/attendance.csv?key=" + encodeURIComponent($("key").value); };
+</script>
+</body>
+</html>
