@@ -22,7 +22,10 @@ not built yet.
 
 ```
 main.py                 FastAPI server
-requirements.txt
+security.py             Rate limiting and security headers
+requirements.txt        Runtime dependencies
+requirements-dev.txt    Test dependencies
+tests/                  Security regression tests
 static/index.html       Student roll call + staff registration
 static/admin.html       Admin dashboard (/admin)
 face_detection_yunet_2023mar.onnx    (download, not in repo)
@@ -60,10 +63,30 @@ face_recognition_sface_2021dec.onnx  (download, not in repo)
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ADMIN_KEY` | `change-me` | Staff key. Always change it. |
+| `ADMIN_KEY` | none | Required. Long random staff key; there is no default. |
+| `APP_ENV` | `development` | Set to `production` to disable `/docs`, `/redoc`, and `/openapi.json`. |
 | `MATCH_THRESHOLD` | `0.40` | Minimum cosine similarity to accept. Calibrate with real users. |
 | `FRONTAL_MAX` | `0.12` | How straight the "looking ahead" frame must be. |
 | `TURN_MIN` | `0.20` | How far the head must turn. |
+| `MAX_UPLOAD_BYTES` | `5242880` | Largest accepted image upload. |
+| `MAX_IMAGE_PIXELS` | `4000000` | Largest accepted decoded image. |
+| `MAX_REGISTRATION_FILES` | `10` | Most photos accepted in one registration. |
+
+## Security baseline
+
+- Admin requests must send `X-Admin-Key`; the key is rejected in query strings.
+- Challenge, roll-call, registration, and admin endpoints are rate-limited per client IP.
+- Challenge and roll-call are also limited per matric number.
+- Errors do not reveal whether a matric number is registered or what scores were obtained.
+- Every response carries CSP, frame, referrer, and permissions headers.
+- Set `APP_ENV=production` when serving outside localhost. Use HTTPS; the app adds HSTS on HTTPS requests.
+
+Run the regression tests:
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+```
 
 ## Using it from other devices
 

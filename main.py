@@ -3,6 +3,7 @@
 Run:  set ADMIN_KEY=yoursecret   then   python main.py
 """
 import csv, datetime as dt, io, os, random, secrets, sqlite3, time
+from contextlib import asynccontextmanager
 
 import cv2
 import numpy as np
@@ -14,23 +15,91 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-ADMIN_KEY = os.getenv("ADMIN_KEY", "change-me")
+from security import SECURITY_HEADERS, RateLimiter, client_ip
+
+ADMIN_KEY = os.getenv("ADMIN_KEY", "").strip()
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+PRODUCTION = APP_ENV in {"production", "prod"}
 THRESHOLD = float(os.getenv("MATCH_THRESHOLD", "0.40"))  # CALIBRATE on your own students
 FRONTAL_MAX = float(os.getenv("FRONTAL_MAX", "0.12"))    # how straight the "looking ahead" frame must be
 TURN_MIN = float(os.getenv("TURN_MIN", "0.20"))          # how far the head must turn
-DB = "rollcall.db"
+DB = os.getenv("DB_PATH", "rollcall.db")
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
+MAX_IMAGE_PIXELS = int(os.getenv("MAX_IMAGE_PIXELS", str(4_000_000)))
+MAX_REGISTRATION_FILES = int(os.getenv("MAX_REGISTRATION_FILES", "10"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 detector = cv2.FaceDetectorYN.create(
     os.path.join(HERE, "face_detection_yunet_2023mar.onnx"), "", (320, 320), 0.8, 0.3, 5000)
 recognizer = cv2.FaceRecognizerSF.create(
     os.path.join(HERE, "face_recognition_sface_2021dec.onnx"), "")
 
-app = FastAPI()
 log = logging.getLogger("uvicorn.error")
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not ADMIN_KEY:
+        raise RuntimeError("ADMIN_KEY must be set to a long random value.")
+    if len(ADMIN_KEY) < 16:
+        log.warning("ADMIN_KEY is shorter than 16 characters.")
+    yield
+
+
+app = FastAPI(
+    docs_url=None if PRODUCTION else "/docs",
+    redoc_url=None if PRODUCTION else "/redoc",
+    openapi_url=None if PRODUCTION else "/openapi.json",
+    lifespan=lifespan,
+)
+
+CHALLENGE_IP_LIMITER = RateLimiter()
+CHALLENGE_MATRIC_LIMITER = RateLimiter()
+ROLLCALL_IP_LIMITER = RateLimiter()
+ROLLCALL_MATRIC_LIMITER = RateLimiter()
+REGISTER_LIMITER = RateLimiter()
+ADMIN_LIMITER = RateLimiter()
+
+AUTH_ERROR = "Not authorised."
+CHALLENGE_ERROR = "Could not start roll call. Check the matric number and try again."
+ROLLCALL_ERROR = "Roll call could not be verified. Try again in better light."
+
+
 def is_admin(*keys) -> bool:
-    return any(secrets.compare_digest(k.encode(), ADMIN_KEY.encode()) for k in keys if k)
+    if not ADMIN_KEY:
+        return False
+    return any(
+        secrets.compare_digest(str(key).encode(), ADMIN_KEY.encode())
+        for key in keys
+        if key
+    )
+
+
+def enforce_rate(limiter, key, limit, window=60.0):
+    if not limiter.allow(key, limit, window):
+        raise HTTPException(
+            429,
+            "Too many requests. Try again shortly.",
+            headers={"Retry-After": str(int(window))},
+        )
+
+
+def read_upload(upload: UploadFile) -> bytes:
+    data = upload.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Image is too large.")
+    return data
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    if request.url.scheme == "https":
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    return response
 
 
 @app.exception_handler(RequestValidationError)
@@ -64,11 +133,15 @@ sql("""CREATE TABLE IF NOT EXISTS attendance(
 
 def find_face(data: bytes):
     """Image bytes -> (image, face row) if exactly one face is visible, else None."""
+    if not data or len(data) > MAX_UPLOAD_BYTES:
+        return None
     img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         return None
     try:
         h, w = img.shape[:2]
+        if h * w > MAX_IMAGE_PIXELS:
+            return None
         detector.setInputSize((w, h))
         _, faces = detector.detect(img)
     except cv2.error:
@@ -98,80 +171,93 @@ def embed(data: bytes) -> np.ndarray:
 
 
 @app.post("/api/register")
-def register(key: str = Form(...), matric: str = Form(...), name: str = Form(...),
-             files: list[UploadFile] = File(...)):
-    if key != ADMIN_KEY:
-        raise HTTPException(401, "Wrong admin key")
-    if len(files) < 2:
-        raise HTTPException(400, "Send at least 2 photos")
-    mean = np.mean([embed(f.file.read()) for f in files], axis=0)
+def register(request: Request, key: str = Form(...), matric: str = Form(...),
+             name: str = Form(...), files: list[UploadFile] = File(...)):
+    ip = client_ip(request)
+    enforce_rate(REGISTER_LIMITER, f"ip:{ip}", 5)
+    if not is_admin(key):
+        log.warning("Registration auth failed from %s", ip)
+        raise HTTPException(401, AUTH_ERROR)
+    if len(files) < 2 or len(files) > MAX_REGISTRATION_FILES:
+        raise HTTPException(400, f"Send between 2 and {MAX_REGISTRATION_FILES} photos.")
+    data = [read_upload(f) for f in files]
+    mean = np.mean([embed(item) for item in data], axis=0)
     mean /= np.linalg.norm(mean)
     sql("INSERT OR REPLACE INTO students VALUES (?,?,?)",
         (matric.strip().upper(), name.strip(), mean.astype(np.float32).tobytes()))
+    log.info("Student registration changed from %s", ip)
     return {"ok": True, "name": name.strip()}
 
 
 @app.post("/api/challenge")
-def challenge(matric: str = Form(...)):
-    if not sql("SELECT 1 FROM students WHERE matric=?", (matric.strip().upper(),)):
-        raise HTTPException(404, "Matric number is not registered. Please see the roll-call desk.")
+def challenge(request: Request, matric: str = Form(...)):
+    ip = client_ip(request)
+    m = matric.strip().upper()
+    enforce_rate(CHALLENGE_IP_LIMITER, f"ip:{ip}", 20)
+    enforce_rate(CHALLENGE_MATRIC_LIMITER, f"matric:{m}", 5)
+    if not sql("SELECT 1 FROM students WHERE matric=?", (m,)):
+        raise HTTPException(400, CHALLENGE_ERROR)
     now = time.time()
     for k in [k for k, v in CHALLENGES.items() if v["exp"] < now]:
         del CHALLENGES[k]
     token = secrets.token_urlsafe(16)
     direction = random.choice(["left", "right"])
-    CHALLENGES[token] = {"matric": matric.strip().upper(), "dir": direction, "exp": now + 30}
+    CHALLENGES[token] = {"matric": m, "dir": direction, "exp": now + 30}
     return {"token": token, "direction": direction}
 
 
 @app.post("/api/rollcall")
-def rollcall(matric: str = Form(...), token: str = Form(...),
+def rollcall(request: Request, matric: str = Form(...), token: str = Form(...),
              frames: list[UploadFile] = File(...)):
+    ip = client_ip(request)
     m = matric.strip().upper()
+    enforce_rate(ROLLCALL_IP_LIMITER, f"ip:{ip}", 20)
+    enforce_rate(ROLLCALL_MATRIC_LIMITER, f"matric:{m}", 10)
     if len(frames) > 15:
-        raise HTTPException(400, "Too many frames sent.")
+        raise HTTPException(400, ROLLCALL_ERROR)
     ch = CHALLENGES.pop(token, None)  # one use only
     if not ch or ch["matric"] != m or ch["exp"] < time.time():
-        raise HTTPException(400, "Challenge expired. Please try again.")
+        raise HTTPException(400, ROLLCALL_ERROR)
     row = sql("SELECT name, emb FROM students WHERE matric=?", (m,))
     if not row:
-        raise HTTPException(404, "Matric number is not registered")
+        raise HTTPException(400, ROLLCALL_ERROR)
     name, emb = row[0]
     stored = np.frombuffer(emb, np.float32)
 
     found = []
     for f in frames:
-        r = find_face(f.file.read())
+        r = find_face(read_upload(f))
         if r:
             found.append((yaw(r[1]), r))
     if len(found) < 4:
-        raise HTTPException(422, "Your face was not clearly visible. Try again in better light.")
+        raise HTTPException(422, ROLLCALL_ERROR)
 
     sign = 1 if ch["dir"] == "left" else -1  # flip if left/right feel reversed
     frontal = min(found, key=lambda t: abs(t[0]))
     turned = max(found, key=lambda t: sign * t[0])
     if abs(frontal[0]) > FRONTAL_MAX or sign * turned[0] < TURN_MIN:
-        raise HTTPException(403, f"Liveness check failed (straight {frontal[0]:+.2f}, "
-                                 f"turn {turned[0]:+.2f}). Look at the camera, then turn "
-                                 f"your head to your {ch['dir']}.")
+        log.info("Liveness rejected for %s (straight %.2f, turn %.2f)",
+                 m, frontal[0], turned[0])
+        raise HTTPException(403, ROLLCALL_ERROR)
 
     s_front = float(np.dot(vec(*frontal[1]), stored))
     s_turn = float(np.dot(vec(*turned[1]), stored))
     if s_front < THRESHOLD or s_turn < THRESHOLD - 0.15:
-        raise HTTPException(403, f"Face does not match this matric number "
-                                 f"(scores {s_front:.2f} / {s_turn:.2f})")
+        log.info("Face match rejected for %s (scores %.2f / %.2f)", m, s_front, s_turn)
+        raise HTTPException(403, ROLLCALL_ERROR)
 
     day = dt.date.today().isoformat()
     now = dt.datetime.now().isoformat(timespec="seconds")
     sql("INSERT OR IGNORE INTO attendance VALUES (?,?,?,?)", (m, day, now, s_front))
     first = sql("SELECT ts FROM attendance WHERE matric=? AND day=?", (m, day))[0][0]
-    return {"name": name, "time": first, "score": round(s_front, 3)}
+    return {"name": name, "time": first}
 
 
 @app.get("/api/attendance.csv")
-def export(day: str = "", key: str = "", x_admin_key: str = Header("")):
-    if not is_admin(key, x_admin_key):
-        raise HTTPException(401, "Wrong admin key")
+def export(request: Request, day: str = "", x_admin_key: str = Header("")):
+    enforce_rate(ADMIN_LIMITER, f"ip:{client_ip(request)}", 30)
+    if not is_admin(x_admin_key):
+        raise HTTPException(401, AUTH_ERROR)
     day = day or dt.date.today().isoformat()
     rows = sql("""SELECT a.matric, s.name, a.ts, ROUND(a.score,3) FROM attendance a
                   JOIN students s USING(matric) WHERE a.day=? ORDER BY a.ts""", (day,))
@@ -194,9 +280,10 @@ def admin_page():
 
 
 @app.get("/api/admin/summary")
-def summary(day: str = "", x_admin_key: str = Header("")):
+def summary(request: Request, day: str = "", x_admin_key: str = Header("")):
+    enforce_rate(ADMIN_LIMITER, f"ip:{client_ip(request)}", 30)
     if not is_admin(x_admin_key):
-        raise HTTPException(401, "Wrong admin key")
+        raise HTTPException(401, AUTH_ERROR)
     day = day or dt.date.today().isoformat()
     present = sql("""SELECT a.matric, s.name, a.ts, ROUND(a.score,3) FROM attendance a
                      JOIN students s USING(matric) WHERE a.day=? ORDER BY a.ts""", (day,))
@@ -206,9 +293,10 @@ def summary(day: str = "", x_admin_key: str = Header("")):
 
 
 @app.delete("/api/admin/student/{matric}")
-def remove_student(matric: str, x_admin_key: str = Header("")):
+def remove_student(request: Request, matric: str, x_admin_key: str = Header("")):
+    enforce_rate(ADMIN_LIMITER, f"ip:{client_ip(request)}", 30)
     if not is_admin(x_admin_key):
-        raise HTTPException(401, "Wrong admin key")
+        raise HTTPException(401, AUTH_ERROR)
     sql("DELETE FROM attendance WHERE matric=?", (matric.upper(),))
     sql("DELETE FROM students WHERE matric=?", (matric.upper(),))
     return {"ok": True}

@@ -139,7 +139,23 @@ $("saveBtn").onclick = async () => {
   const d = await send("/api/register", fd, $("saveBtn"));
   if (d) { show(`Registered ${d.name}.`, true); shots = []; $("count").textContent = 0; $("saveBtn").disabled = true; }
 };
-$("csvBtn").onclick = () => { location.href = "/api/attendance.csv?key=" + encodeURIComponent($("key").value); };
+$("csvBtn").onclick = async () => {
+  $("csvBtn").disabled = true;
+  try {
+    const res = await fetch("/api/attendance.csv", { headers: { "X-Admin-Key": $("key").value } });
+    if (!res.ok) throw new Error("Could not download attendance (" + res.status + ").");
+    const url = URL.createObjectURL(await res.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "rollcall.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    show(e.message, false);
+  } finally {
+    $("csvBtn").disabled = false;
+  }
+};
 </script>
 </body>
 </html>
