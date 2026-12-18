@@ -15,7 +15,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from security import SECURITY_HEADERS, RateLimiter, client_ip
+from security import (
+    SECURITY_HEADERS,
+    NetworkPolicy,
+    RateLimiter,
+    client_ip,
+    is_admin_path,
+)
 
 ADMIN_KEY = os.getenv("ADMIN_KEY", "").strip()
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
@@ -28,6 +34,7 @@ MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
 MAX_IMAGE_PIXELS = int(os.getenv("MAX_IMAGE_PIXELS", str(4_000_000)))
 MAX_REGISTRATION_FILES = int(os.getenv("MAX_REGISTRATION_FILES", "10"))
 HERE = os.path.dirname(os.path.abspath(__file__))
+NETWORK_POLICY = NetworkPolicy.from_env()
 detector = cv2.FaceDetectorYN.create(
     os.path.join(HERE, "face_detection_yunet_2023mar.onnx"), "", (320, 320), 0.8, 0.3, 5000)
 recognizer = cv2.FaceRecognizerSF.create(
@@ -92,7 +99,18 @@ def read_upload(upload: UploadFile) -> bytes:
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
-    response = await call_next(request)
+    host = client_ip(request)
+    allowed = (
+        NETWORK_POLICY.allows_admin(host)
+        if is_admin_path(request.url.path)
+        else NETWORK_POLICY.allows_client(host)
+    )
+    if not allowed:
+        response = JSONResponse(
+            {"detail": "Not available from this network."}, status_code=403
+        )
+    else:
+        response = await call_next(request)
     for name, value in SECURITY_HEADERS.items():
         response.headers.setdefault(name, value)
     if request.url.scheme == "https":

@@ -71,6 +71,8 @@ face_recognition_sface_2021dec.onnx  (download, not in repo)
 | `MAX_UPLOAD_BYTES` | `5242880` | Largest accepted image upload. |
 | `MAX_IMAGE_PIXELS` | `4000000` | Largest accepted decoded image. |
 | `MAX_REGISTRATION_FILES` | `10` | Most photos accepted in one registration. |
+| `ALLOWED_CLIENT_NETWORKS` | none | Comma-separated IP/CIDR ranges allowed to use the app. Staff ranges are also allowed. Empty allows any client. |
+| `ALLOWED_STAFF_NETWORKS` | none | Comma-separated IP/CIDR ranges allowed to open `/admin` and admin APIs. Empty uses the client rule only. |
 
 ## Security baseline
 
@@ -79,6 +81,7 @@ face_recognition_sface_2021dec.onnx  (download, not in repo)
 - Challenge and roll-call are also limited per matric number.
 - Errors do not reveal whether a matric number is registered or what scores were obtained.
 - Every response carries CSP, frame, referrer, and permissions headers.
+- `ALLOWED_CLIENT_NETWORKS` and `ALLOWED_STAFF_NETWORKS` enforce server-side IP/CIDR allowlists. Admin routes require a staff range when one is set, even with a valid admin key.
 - Set `APP_ENV=production` when serving outside localhost. Use HTTPS; the app adds HSTS on HTTPS requests.
 
 Run the regression tests:
@@ -96,7 +99,7 @@ the server starts on port 8443 with HTTPS. Never commit those files.
 
 ## Roadmap
 
-- Hostel Wi-Fi lock (server-side subnet check) and restricting `/admin` to staff machines
+- Set the school subnet ranges in `ALLOWED_CLIENT_NETWORKS` and `ALLOWED_STAFF_NETWORKS`
 - Production hosting on the school network
 - More liveness challenges (blink, smile)
 - Consent notice and data-retention policy

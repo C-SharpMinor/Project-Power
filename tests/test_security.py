@@ -8,8 +8,10 @@ os.environ["DB_PATH"] = os.path.join(tempfile.gettempdir(), f"project-power-{uui
 
 from fastapi.testclient import TestClient
 
+import pytest
+
 import main
-from security import RateLimiter
+from security import NetworkPolicy, RateLimiter, parse_networks
 
 client = TestClient(main.app)
 
@@ -87,3 +89,62 @@ def test_challenge_is_rate_limited_before_lookup():
 
 def test_oversized_uploads_are_rejected_before_decoding():
     assert main.find_face(b"x" * (main.MAX_UPLOAD_BYTES + 1)) is None
+
+
+def test_network_policy_restricts_clients_and_admins():
+    policy = NetworkPolicy(
+        client_networks=parse_networks("192.168.1.0/24"),
+        staff_networks=parse_networks("10.0.0.0/24"),
+    )
+
+    assert policy.allows_client("192.168.1.20")
+    assert policy.allows_client("10.0.0.5")
+    assert policy.allows_client("::ffff:192.168.1.20")
+    assert not policy.allows_client("203.0.113.10")
+    assert policy.allows_admin("10.0.0.5")
+    assert not policy.allows_admin("192.168.1.20")
+
+
+def test_network_policy_can_restrict_only_admin_routes():
+    policy = NetworkPolicy(staff_networks=parse_networks("10.0.0.0/24"))
+
+    assert policy.allows_client("203.0.113.10")
+    assert policy.allows_admin("10.0.0.5")
+    assert not policy.allows_admin("203.0.113.10")
+
+    unrestricted = NetworkPolicy()
+    assert unrestricted.allows_client("203.0.113.10")
+    assert unrestricted.allows_admin("203.0.113.10")
+
+
+def test_invalid_network_config_is_rejected():
+    with pytest.raises(ValueError, match="ALLOWED_CLIENT_NETWORKS"):
+        parse_networks("not-a-network", "ALLOWED_CLIENT_NETWORKS")
+
+
+def test_network_locks_return_forbidden_with_security_headers(monkeypatch):
+    policy = NetworkPolicy(
+        client_networks=parse_networks("192.168.1.0/24"),
+        staff_networks=parse_networks("10.0.0.0/24"),
+    )
+    monkeypatch.setattr(main, "NETWORK_POLICY", policy)
+
+    monkeypatch.setattr(main, "client_ip", lambda request: "192.168.1.20")
+    assert client.get("/").status_code == 200
+    response = client.get("/admin")
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Not available from this network."
+    assert response.headers["x-frame-options"] == "DENY"
+    assert client.get("/static/admin.html").status_code == 403
+    response = client.get(
+        "/api/admin/summary", headers={"X-Admin-Key": "test-admin-key-123456"}
+    )
+    assert response.status_code == 403
+
+    monkeypatch.setattr(main, "client_ip", lambda request: "203.0.113.10")
+    response = client.get("/")
+    assert response.status_code == 403
+    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+
+    monkeypatch.setattr(main, "client_ip", lambda request: "10.0.0.5")
+    assert client.get("/admin").status_code == 200
