@@ -59,6 +59,35 @@ face_recognition_sface_2021dec.onnx  (download, not in repo)
 3. **Admin:** `/admin` shows who has signed and who hasn't for any date, plus CSV export and removal
    of a student.
 
+## Demo values and simulation
+
+`demo.env.example` shows safe demo settings for a local run. The demo student network is
+`192.168.1.0/24` and the demo staff network is `10.0.0.0/24`, with `127.0.0.1/32` added so a local
+browser can reach both. These are placeholders, not school ranges. Replace them, the admin key,
+and any other settings before real use.
+
+Run the deterministic simulation with fake faces, demo network ranges, and a temporary database:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\simulate_demo.py
+```
+
+The simulation checks student, staff, and outside network access, registration, challenge, roll
+call, admin summary, and CSV export. It does not replace the camera test on a tablet.
+
+For a manual local demo, set the same values in PowerShell, then start the server:
+
+```powershell
+$env:ADMIN_KEY = "demo-admin-key-change-before-real-use"
+$env:APP_ENV = "production"
+$env:ALLOWED_CLIENT_NETWORKS = "127.0.0.1/32,192.168.1.0/24"
+$env:ALLOWED_STAFF_NETWORKS = "127.0.0.1/32,10.0.0.0/24"
+.\.venv\Scripts\python.exe main.py
+```
+
+Only requests from those ranges are accepted while the network variables are set. To test from a
+phone or tablet, add its address range to the demo values or use a range already listed.
+
 ## Configuration (environment variables)
 
 | Variable | Default | Meaning |
