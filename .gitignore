@@ -20,3 +20,6 @@ __pycache__/
 .venv/
 venv/
 .vscode/
+
+.env
+rollcall.db
