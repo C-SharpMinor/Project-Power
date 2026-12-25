@@ -17,15 +17,27 @@
   button { padding:.6rem .9rem; font:inherit; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
   button.alt { background:transparent; color:var(--accent); }
   button.del { padding:.2rem .5rem; font-size:.85rem; background:transparent; color:var(--bad); border-color:var(--bad); }
+  button:disabled { opacity:.5; cursor:default; }
   button:focus-visible, input:focus-visible { outline:3px solid #e0a100; outline-offset:2px; }
   .stats { display:flex; gap:1rem; margin-top:1rem; }
   .stat { flex:1; padding:.75rem; background:#fff; border:1px solid var(--line); border-radius:8px; }
   .stat b { display:block; font-size:1.6rem; }
+  .diag { margin-top:1rem; padding:.65rem .85rem; background:#fff; border:1px solid var(--line); border-radius:8px; font-size:.9rem; color:var(--muted); display:none; }
+  .diag b { color:var(--ink); }
+  .card { margin-top:1.25rem; padding:1rem; background:#fff; border:1px solid var(--line); border-radius:8px; }
+  .reg-grid { display:grid; grid-template-columns: 1fr 1fr; gap:1rem; align-items:start; }
+  @media (max-width: 700px) { .reg-grid { grid-template-columns: 1fr; } }
+  video { width:100%; aspect-ratio:4/3; background:#000; border-radius:8px; transform:scaleX(-1); object-fit:cover; }
+  .field { margin-bottom:.65rem; }
+  .field label { display:block; font-weight:bold; font-size:.9rem; margin-bottom:.2rem; }
+  .field input { width:100%; }
   .wrap { overflow-x:auto; }
   table { width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--line); }
   th, td { text-align:left; padding:.45rem .7rem; border-bottom:1px solid var(--line); }
   th { background:#e8ebe7; }
-  #msg { margin-top:1rem; padding:.7rem; border-radius:6px; display:none; background:#f8e1df; color:var(--bad); }
+  #msg { margin-top:1rem; padding:.7rem; border-radius:6px; display:none; }
+  #msg.bad { display:block; background:#f8e1df; color:var(--bad); }
+  #msg.ok { display:block; background:#dff1e7; color:var(--ok); }
   .empty { color:var(--muted); padding:.5rem 0; }
 </style>
 </head>
@@ -37,13 +49,35 @@
     <div><label for="day">Date</label><input id="day" type="date"></div>
     <button id="load">Load</button>
     <button id="csv" class="alt">Download CSV</button>
+    <div><label for="search">Filter list</label><input id="search" placeholder="Name or matric"></div>
   </div>
   <div id="msg" role="alert"></div>
+  <div id="diag" class="diag"></div>
 
   <div class="stats">
     <div class="stat"><b id="nPresent">–</b>Signed</div>
     <div class="stat"><b id="nAbsent">–</b>Not signed</div>
   </div>
+
+  <section class="card">
+    <h2 style="margin-top:0">Register student (staff only)</h2>
+    <div class="reg-grid">
+      <div>
+        <video id="cam" autoplay playsinline muted></video>
+        <canvas id="snap" hidden></canvas>
+        <div class="bar" style="margin-top:.5rem">
+          <button id="camBtn" class="alt" type="button">Start camera</button>
+          <button id="shotBtn" class="alt" type="button" disabled>Take photo (<span id="count">0</span> of 3)</button>
+          <button id="clearBtn" class="alt" type="button" disabled>Reset</button>
+        </div>
+      </div>
+      <div>
+        <div class="field"><label for="rMatric">Matric number</label><input id="rMatric" autocomplete="off" autocapitalize="characters"></div>
+        <div class="field"><label for="rName">Full name</label><input id="rName" autocomplete="off"></div>
+        <button id="saveBtn" type="button" disabled>Save registration</button>
+      </div>
+    </div>
+  </section>
 
   <h2>Signed</h2>
   <div class="wrap"><table><thead><tr><th>Matric</th><th>Name</th><th>Time</th><th>Score</th><th></th></tr></thead><tbody id="present"></tbody></table></div>
@@ -57,30 +91,45 @@ const $ = id => document.getElementById(id);
 $("day").value = new Date().toLocaleDateString("en-CA");
 $("key").value = sessionStorage.getItem("adminKey") || "";
 
-function fail(text) { const m = $("msg"); m.textContent = text; m.style.display = text ? "block" : "none"; }
+let lastData = null;
+let stream = null;
+let shots = [];
+
+function notice(text, kind = "bad") {
+  const m = $("msg");
+  m.textContent = text;
+  m.className = text ? kind : "";
+}
 
 async function api(url, opts = {}) {
-  fail("");
+  notice("");
   try {
-    const res = await fetch(url, { ...opts, headers: { "X-Admin-Key": $("key").value } });
+    const headers = { ...(opts.headers || {}), "X-Admin-Key": $("key").value };
+    const res = await fetch(url, { ...opts, headers });
     if (!res.ok) {
       let d = {}; try { d = await res.json(); } catch (_) {}
       throw new Error(typeof d.detail === "string" ? d.detail : "Request failed (" + res.status + ")");
     }
     return res;
   } catch (e) {
-    fail(e instanceof TypeError ? "Cannot reach the server." : e.message);
+    notice(e instanceof TypeError ? "Cannot reach the server." : e.message, "bad");
     return null;
   }
 }
 
 function cell(tr, text) { const td = document.createElement("td"); td.textContent = text; tr.appendChild(td); }
+
 function fill(body, rows, cols, matricIdx) {
   body.replaceChildren();
-  if (!rows.length) { const tr = body.insertRow(); const td = tr.insertCell(); td.colSpan = cols + 1; td.className = "empty"; td.textContent = "None"; return; }
-  rows.forEach(r => {
+  const q = $("search").value.trim().toLowerCase();
+  const filtered = q ? rows.filter(r => String(r[0]).toLowerCase().includes(q) || String(r[1]).toLowerCase().includes(q)) : rows;
+  if (!filtered.length) {
+    const tr = body.insertRow(); const td = tr.insertCell();
+    td.colSpan = cols + 1; td.className = "empty"; td.textContent = "None"; return;
+  }
+  filtered.forEach(r => {
     const tr = body.insertRow();
-    r.forEach((v, i) => cell(tr, i === 2 && cols === 4 ? String(v).replace("T", " ").slice(11) : v));
+    r.forEach((v, i) => cell(tr, i === 2 && cols === 4 ? String(v).replace("T", " ").slice(11, 19) : v));
     const td = tr.insertCell(), b = document.createElement("button");
     b.className = "del"; b.textContent = "Remove";
     b.onclick = () => remove(r[matricIdx], r[1]);
@@ -88,25 +137,99 @@ function fill(body, rows, cols, matricIdx) {
   });
 }
 
+function renderTables() {
+  if (!lastData) return;
+  $("nPresent").textContent = lastData.present.length;
+  $("nAbsent").textContent = lastData.absent.length;
+  fill($("present"), lastData.present, 4, 0);
+  fill($("absent"), lastData.absent, 2, 0);
+}
+
 async function load() {
   const res = await api("/api/admin/summary?day=" + $("day").value);
   if (!res) return;
   sessionStorage.setItem("adminKey", $("key").value);
-  const d = await res.json();
-  $("nPresent").textContent = d.present.length; $("nAbsent").textContent = d.absent.length;
-  fill($("present"), d.present, 4, 0); fill($("absent"), d.absent, 2, 0);
+  lastData = await res.json();
+  renderTables();
+
+  if (lastData.diagnostics) {
+    const d = lastData.diagnostics;
+    const box = $("diag");
+    box.style.display = "block";
+    box.innerHTML =
+      `<b>Your detected IP:</b> ${d.your_ip} &nbsp;|&nbsp; ` +
+      `<b>Curfew:</b> ${d.curfew_window} (${d.curfew_open ? "OPEN" : "CLOSED"}) &nbsp;|&nbsp; ` +
+      `<b>Hall subnets:</b> ${d.client_networks.length ? d.client_networks.join(", ") : "UNRESTRICTED"} &nbsp;|&nbsp; ` +
+      `<b>Staff subnets:</b> ${d.staff_networks.length ? d.staff_networks.join(", ") : "SAME AS HALL"}`;
+  }
 }
+
 async function remove(matric, name) {
   if (!confirm(`Remove ${name} (${matric}) and all their attendance records? This cannot be undone.`)) return;
   if (await api("/api/admin/student/" + encodeURIComponent(matric), { method: "DELETE" })) load();
 }
+
 async function csv() {
   const res = await api("/api/attendance.csv?day=" + $("day").value);
   if (!res) return;
   const a = document.createElement("a");
   a.href = URL.createObjectURL(await res.blob()); a.download = `rollcall_${$("day").value}.csv`; a.click();
 }
-$("load").onclick = load; $("csv").onclick = csv;
+
+// Staff registration camera controls
+$("camBtn").onclick = async () => {
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = null; $("cam").srcObject = null;
+    $("camBtn").textContent = "Start camera"; $("shotBtn").disabled = true;
+    return;
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: 640, height: 480 } });
+    $("cam").srcObject = stream;
+    $("camBtn").textContent = "Stop camera"; $("shotBtn").disabled = false;
+  } catch (_) {
+    notice("Camera blocked. Open /admin over HTTPS and allow camera permission.", "bad");
+  }
+};
+
+$("shotBtn").onclick = async () => {
+  const cam = $("cam"), snap = $("snap");
+  if (!cam.videoWidth) return notice("Camera is not ready yet.", "bad");
+  snap.width = cam.videoWidth; snap.height = cam.videoHeight;
+  snap.getContext("2d").drawImage(cam, 0, 0);
+  const blob = await new Promise(r => snap.toBlob(r, "image/jpeg", 0.92));
+  shots.push(blob);
+  $("count").textContent = shots.length;
+  $("clearBtn").disabled = false;
+  $("saveBtn").disabled = shots.length < 3;
+};
+
+$("clearBtn").onclick = () => {
+  shots = []; $("count").textContent = 0; $("saveBtn").disabled = true; $("clearBtn").disabled = true;
+};
+
+$("saveBtn").onclick = async () => {
+  const fd = new FormData();
+  fd.append("matric", $("rMatric").value);
+  fd.append("name", $("rName").value);
+  shots.forEach((b, i) => fd.append("files", b, `p${i}.jpg`));
+  $("saveBtn").disabled = true;
+  const res = await api("/api/register", { method: "POST", body: fd });
+  if (res) {
+    const d = await res.json();
+    notice(`Registered ${d.name}.`, "ok");
+    shots = []; $("count").textContent = 0; $("clearBtn").disabled = true;
+    $("rMatric").value = ""; $("rName").value = "";
+    load();
+  } else {
+    $("saveBtn").disabled = shots.length < 3;
+  }
+};
+
+$("load").onclick = load;
+$("csv").onclick = csv;
+$("search").oninput = renderTables;
 if ($("key").value) load();
 </script>
 </body>

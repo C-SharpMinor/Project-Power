@@ -122,11 +122,15 @@ if __name__ == "__main__":
     demo_workdir = tempfile.TemporaryDirectory()
     os.environ.update(
         {
+            "ENV_FILE": "",
             "ADMIN_KEY": DEMO_ADMIN_KEY,
             "APP_ENV": "production",
             "DB_PATH": os.path.join(demo_workdir.name, "rollcall-demo.db"),
             "ALLOWED_CLIENT_NETWORKS": DEMO_CLIENT_NETWORK,
             "ALLOWED_STAFF_NETWORKS": DEMO_STAFF_NETWORK,
+            "TRUSTED_PROXY_NETWORKS": "",
+            "CURFEW_START": "",
+            "CURFEW_END": "",
         }
     )
     import main
